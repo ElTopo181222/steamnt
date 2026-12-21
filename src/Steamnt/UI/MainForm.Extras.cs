@@ -72,9 +72,10 @@ namespace Steamnt.UI
                 return;
             }
             if (_launcher != null && _launcher.HasPendingWork && MessageBox.Show(
-                    "Hay una instalación o actualización en marcha.\nSi sales, Steam no se cerrará solo al terminar. ¿Salir?",
+                    "Hay una instalación o actualización en marcha.\nSi sales, Steam seguirá con ella y steamn't la retomará al volver a abrirse. ¿Salir?",
                     "steamn't", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             _exiting = true;
+            if (_launcher != null) _launcher.SaveNow();
             Close();
         }
 
@@ -240,7 +241,7 @@ namespace Steamnt.UI
 
         private void OnClock(DateTime now)
         {
-            if (IsScheduleDue(_settings, now) && !_requestingUpdate && !_moving && !_launcher.HasPendingWork && !_launcher.IsPlaying)
+            if (IsScheduleDue(_settings, now) && !_moving && !_launcher.HasPendingWork && !_launcher.IsPlaying)
             {
                 RunSchedule(now);
                 return;

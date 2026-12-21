@@ -10,6 +10,8 @@ namespace Steamnt.Library
     {
         public int AppId;
         public string Name;
+        public string Source = "Steam";     // o la tienda / "Otro" si no es de Steam
+        public string LaunchTarget, LaunchArgs = "", WatchExe; // solo juegos externos
         public string InstallDir;   // ruta completa de la carpeta del juego
         public string LibraryPath;  // raíz de la biblioteca (contiene steamapps)
         public long SizeOnDisk;
@@ -34,6 +36,9 @@ namespace Steamnt.Library
         {
             get { return Installed && !Updating && ((StateFlags & 0x402) != 0 || (BuildId > 0 && RemoteBuildId > Math.Max(BuildId, TargetBuildId))); }
         }
+
+        /// <summary>Los juegos externos usan identificadores negativos.</summary>
+        public bool IsSteam { get { return AppId > 0; } }
 
         public string Status
         {

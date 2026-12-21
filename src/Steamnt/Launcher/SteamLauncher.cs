@@ -44,6 +44,11 @@ namespace Steamnt.Launcher
         public event Action<Game, bool> GameExited; // bool: se detectó el proceso del juego
         public event Action<UpdateReport> Finished;
         public event Action<List<AppProgress>> ActivityChanged;
+        public event Action QueueChanged;
+        public event Action<Exception> QueueFailed;
+
+        /// <summary>Se llama una vez por juego antes de actualizarlo (copia de partidas). Puede tardar.</summary>
+        public Action<Game> BeforeUpdate;
 
         // Estado del vigilante, protegido por _sync.
         private readonly object _sync = new object();
@@ -53,14 +58,25 @@ namespace Steamnt.Launcher
         private bool _openedByUs;      // Steam lo abrió steamn't: solo entonces se cierra solo
         private bool _closeAfterGame;  // un juego ha terminado y toca cerrar cuando no haya descargas
         private bool _job;             // actualización programada en curso
-        private int _preparing;        // órdenes que aún se están enviando
-        private int _watching;         // juegos lanzados que aún se vigilan
+        private readonly List<Game> _queue = new List<Game>();  // aún no enviados a Steam
+        private readonly List<Game> _paused = new List<Game>(); // detenidos por el usuario o por un cierre
+        private readonly List<int> _playing = new List<int>();  // juegos lanzados que aún se vigilan
+        private Game _current;
+        private bool _working;         // hay un hilo atendiendo la cola
+        private int _run;              // identifica al hilo actual de la cola: al pausar cambia y el anterior se retira
+        private DateTime _closingUntil;
+        private readonly string _statePath;
+        private string _savedState = "";
         private DateTime _idleSince = DateTime.UtcNow;
         private DateTime _lastAlive;
         private bool _hadActivity;
 
         public SteamLauncher(string steamPath, Settings settings)
+            : this(steamPath, settings, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "session.json")) { }
+
+        public SteamLauncher(string steamPath, Settings settings, string statePath)
         {
+            _statePath = statePath;
             _steamPath = steamPath;
             _settings = settings;
             _activity = new SteamActivity(Path.Combine(steamPath, @"logs\content_log.txt"));
@@ -71,6 +87,8 @@ namespace Steamnt.Launcher
         {
             new Thread(() =>
             {
+                try { Restore(); }
+                catch (Exception ex) { Log.Error("Retomar la sesión", ex); }
                 while (true)
                 {
                     try { Tick(); }
@@ -83,12 +101,12 @@ namespace Steamnt.Launcher
         /// <summary>Hay algo pedido desde steamn't que Steam aún no ha terminado.</summary>
         public bool HasPendingWork
         {
-            get { lock (_sync) return _requested.Count > 0 || _preparing > 0 || _job || _closeAfterGame; }
+            get { lock (_sync) return _requested.Count > 0 || _working || _job || _closeAfterGame; }
         }
 
         public bool IsPlaying
         {
-            get { lock (_sync) return _watching > 0 || _activity.AnyAppRunning; }
+            get { lock (_sync) return _playing.Count > 0 || _activity.AnyAppRunning; }
         }
 
         private void MarkOpenedByUs()
@@ -143,7 +161,7 @@ namespace Steamnt.Launcher
                     _activity.Reset();
                     _idleSince = now;
                     // Margen por si Steam se reinicia para actualizarse a sí mismo.
-                    if (now - _lastAlive > RestartGrace && _preparing == 0)
+                    if (now - _lastAlive > RestartGrace && !_working)
                     {
                         bool lost = _job;
                         foreach (var r in _requested.Values) if (!r.Dialog) lost = true;
@@ -152,6 +170,7 @@ namespace Steamnt.Launcher
                     }
                 }
                 snapshot = _activity.Snapshot();
+                SaveState();
             }
 
             if (snapshot.Count > 0 || _hadActivity)
@@ -186,7 +205,7 @@ namespace Steamnt.Launcher
                 else if (r.Dialog && age > TimeSpan.FromMinutes(10)) _requested.Remove(id); // diálogo cancelado
                 else waiting = true;
             }
-            if (waiting || _watching > 0 || _preparing > 0) return null;
+            if (waiting || _playing.Count > 0 || _working) return null;
             if (_finished.Count == 0 && !_closeAfterGame && !_job) return null;
 
             bool wantClose = _openedByUs && (_closeAfterGame || _settings.CloseSteamOnUpdateFinished);
@@ -259,7 +278,27 @@ namespace Steamnt.Launcher
             if (startedByUs) MarkOpenedByUs();
             Run(args);
 
-            lock (_sync) _watching++;
+            StartWatch(game);
+        }
+
+        /// <summary>Lanza un juego que no es de Steam y lo vigila igual.</summary>
+        public void LaunchExternal(Game game, string options)
+        {
+            string args = (game.LaunchArgs + " " + (options ?? "")).Trim();
+            var psi = new ProcessStartInfo(game.LaunchTarget, args) { UseShellExecute = true };
+            if (File.Exists(game.LaunchTarget)) psi.WorkingDirectory = Path.GetDirectoryName(game.LaunchTarget);
+            var p = Process.Start(psi);
+            if (p != null) p.Dispose();
+            StartWatch(game);
+        }
+
+        private void StartWatch(Game game)
+        {
+            lock (_sync)
+            {
+                if (_playing.Contains(game.AppId)) return;
+                _playing.Add(game.AppId);
+            }
             var t = new Thread(() =>
             {
                 bool played = false;
@@ -269,8 +308,8 @@ namespace Steamnt.Launcher
                 {
                     lock (_sync)
                     {
-                        _watching--;
-                        if (played && _openedByUs && _settings.CloseSteamOnGameExit)
+                        _playing.Remove(game.AppId);
+                        if (played && game.IsSteam && _openedByUs && _settings.CloseSteamOnGameExit)
                         {
                             _closeAfterGame = true;
                             _idleSince = DateTime.UtcNow; // margen para que Steam retome las descargas
@@ -280,7 +319,6 @@ namespace Steamnt.Launcher
             }) { IsBackground = true, Name = "watch-" + game.AppId };
             t.Start();
         }
-
         /// <summary>Abre el diálogo de instalación de Steam para un juego no instalado.</summary>
         public void Install(Game game) { Dialog(game, Kind.Install, "install"); }
 
@@ -301,90 +339,321 @@ namespace Steamnt.Launcher
             Process.Start(new ProcessStartInfo(SteamExe, args) { UseShellExecute = false }).Dispose();
         }
 
-        /// <summary>
-        /// Pide a Steam que verifique los juegos y descargue lo que falte, sin lanzarlos.
-        /// Bloquea hasta que Steam tiene la sesión iniciada: llamar desde un hilo secundario.
-        /// </summary>
-        public void Update(IList<Game> games) { Update(games, false); }
+        // ---------------- Cola de actualizaciones ----------------
 
-        /// <summary>Abre Steam, deja que detecte novedades y actualiza lo pendiente (más lo indicado en known).</summary>
-        public void UpdateEverything(IList<Game> known) { Update(known, true); }
-
-        private void Update(IList<Game> games, bool job)
+        public QueueSnapshot GetQueue()
         {
-            bool start = !IsSteamRunning();
-            if (start) MarkOpenedByUs();
-            lock (_sync) { _preparing++; if (job) _job = true; }
+            lock (_sync) return new QueueSnapshot { Current = _current, Waiting = new List<Game>(_queue), Paused = new List<Game>(_paused) };
+        }
+
+        /// <summary>
+        /// Añade juegos a la cola; Steam los verifica y descarga lo que falte de uno en uno, sin lanzarlos.
+        /// Con job, además se espera a que Steam detecte novedades y se actualiza todo lo pendiente.
+        /// Si había algo en pausa, se reanuda primero.
+        /// </summary>
+        public void Enqueue(IList<Game> games, bool job)
+        {
+            lock (_sync)
+            {
+                foreach (var g in _paused) AddToQueue(g);
+                _paused.Clear();
+                foreach (var g in games) if (g.IsSteam) AddToQueue(g);
+                if (job) _job = true;
+                if (!_working && (_queue.Count > 0 || job))
+                {
+                    _working = true;
+                    int run = ++_run;
+                    new Thread(() => Work(run)) { IsBackground = true, Name = "update-queue" }.Start();
+                }
+            }
+            RaiseQueue();
+        }
+
+        private void AddToQueue(Game g)
+        {
+            if (_current != null && _current.AppId == g.AppId) return;
+            if (!_queue.Exists(x => x.AppId == g.AppId)) _queue.Add(g);
+        }
+
+        public void MoveInQueue(int appId, int delta)
+        {
+            lock (_sync)
+            {
+                int i = _queue.FindIndex(g => g.AppId == appId), to = i + delta;
+                if (i < 0 || to < 0 || to >= _queue.Count) return;
+                var g2 = _queue[i];
+                _queue.RemoveAt(i);
+                _queue.Insert(to, g2);
+            }
+            RaiseQueue();
+        }
+
+        public void RemoveFromQueue(int appId)
+        {
+            lock (_sync)
+            {
+                _queue.RemoveAll(g => g.AppId == appId);
+                _paused.RemoveAll(g => g.AppId == appId);
+            }
+            RaiseQueue();
+        }
+
+        /// <summary>
+        /// Detiene las descargas y guarda lo que falte para reanudarlo. Steam no ofrece una orden externa
+        /// de pausa: se le cierra, y él conserva lo ya descargado.
+        /// </summary>
+        public void Pause()
+        {
+            var installed = SteamLibrary.Scan(_steamPath);
+            lock (_sync)
+            {
+                _run++;
+                _working = false;
+                var left = new List<Game>();
+                if (_current != null) left.Add(_current);
+                foreach (var p in _activity.Snapshot())
+                {
+                    var g = installed.Find(x => x.AppId == p.AppId);
+                    if (g != null && !left.Exists(x => x.AppId == g.AppId)) left.Add(g);
+                }
+                foreach (var g in _queue) if (!left.Exists(x => x.AppId == g.AppId)) left.Add(g);
+                foreach (var g in left) if (!_paused.Exists(x => x.AppId == g.AppId)) _paused.Add(g);
+                _queue.Clear();
+                _current = null;
+                Clear();
+            }
+            Shutdown();
+            RaiseQueue();
+        }
+
+        public void Resume() { Enqueue(new Game[0], false); }
+
+        private void RaiseQueue()
+        {
+            var h = QueueChanged;
+            if (h != null) h();
+        }
+
+        private bool Stopped(int run) { lock (_sync) return run != _run; }
+
+        private void Work(int run)
+        {
             try
             {
-                Ask(games, Kind.Update);
-                if (start) Run(_settings.SteamArgs);
-
-                // Las órdenes enviadas antes de iniciar sesión se pueden perder.
-                var end = DateTime.UtcNow + TimeSpan.FromMinutes(3);
-                while (!IsLoggedIn())
+                if (DateTime.UtcNow < _closingUntil) WaitForSteamExit(TimeSpan.FromSeconds(30)); // se acaba de pausar
+                bool start = !IsSteamRunning(), job;
+                var saved = new HashSet<int>();
+                List<Game> first;
+                lock (_sync) { job = _job; first = new List<Game>(_queue); }
+                if (start)
                 {
-                    if (DateTime.UtcNow > end) throw new TimeoutException("Steam no ha iniciado sesión. Ábrelo y vuelve a intentarlo.");
-                    Thread.Sleep(1000);
+                    // Al abrirse, Steam puede empezar por su cuenta: las copias van antes.
+                    foreach (var g in first) Prepare(g, saved);
+                    if (Stopped(run)) return;
+                    MarkOpenedByUs();
+                    lock (_sync) _job = job;
+                    Run(_settings.SteamArgs);
                 }
+                WaitForLogin(run);
+                if (Stopped(run)) return;
                 // Al arrancar, Steam suele empezar solo con lo pendiente; para ver novedades necesita algo más.
-                if (start) Thread.Sleep(job ? 45000 : 6000);
-
+                if (start) Wait(job ? 45000 : 6000, run);
                 if (job)
                 {
-                    var all = new List<Game>(games);
-                    foreach (var g in SteamLibrary.Scan(_steamPath))
-                        if (g.UpdatePending && !all.Exists(x => x.AppId == g.AppId)) all.Add(g);
-                    var extra = all.FindAll(g => !games.Contains(g));
-                    lock (_sync) extra.RemoveAll(g => _requested.ContainsKey(g.AppId));
-                    Ask(extra, Kind.Update);
-                    games = all;
+                    var pending = SteamLibrary.Scan(_steamPath).FindAll(g => g.UpdatePending);
+                    lock (_sync) if (run == _run) foreach (var g in pending) AddToQueue(g);
                 }
 
-                // Lo que ya está en marcha no necesita la orden, que además puede abrir la ventana de Steam.
-                var idle = new List<Game>();
-                lock (_sync)
+                while (true)
                 {
-                    _activity.Poll();
-                    foreach (var g in games)
+                    Game g;
+                    lock (_sync)
                     {
-                        bool active = _activity.IsBusy(g.AppId) && !_activity.IsPaused(g.AppId);
-                        if (!active && !(start && _activity.WasSeen(g.AppId))) idle.Add(g);
+                        if (run != _run) return;
+                        if (_queue.Count == 0) { _current = null; _working = false; _idleSince = DateTime.UtcNow; break; }
+                        g = _current = _queue[0];
+                        _queue.RemoveAt(0);
                     }
+                    RaiseQueue();
+                    Prepare(g, saved);
+                    if (Stopped(run)) return;
+                    UpdateOne(g, run);
                 }
-                if (idle.Count == 0) return;
-
-                SteamWindow.RunHidden(() =>
-                {
-                    foreach (var g in idle)
-                    {
-                        Run("\"steam://validate/" + g.AppId + "\"");
-                        Thread.Sleep(1000);
-                    }
-                });
             }
-            catch
+            catch (Exception ex)
             {
                 lock (_sync)
                 {
-                    foreach (var g in games) _requested.Remove(g.AppId);
-                    if (job) _job = false;
-                }
-                throw;
-            }
-            finally
-            {
-                lock (_sync)
-                {
-                    _preparing--;
+                    if (run != _run) return;
+                    // Nada se pierde: lo que faltaba queda en pausa para reintentarlo.
+                    if (_current != null) { _requested.Remove(_current.AppId); _paused.Add(_current); }
+                    _paused.AddRange(_queue);
+                    _queue.Clear();
+                    _job = false;
+                    _current = null;
+                    _working = false;
                     _idleSince = DateTime.UtcNow;
-                    foreach (var g in games)
+                }
+                var h = QueueFailed;
+                if (h != null) h(ex);
+            }
+            RaiseQueue();
+        }
+        private void Wait(int ms, int run)
+        {
+            for (int i = 0; i < ms; i += 500)
+            {
+                if (Stopped(run)) return;
+                Thread.Sleep(500);
+            }
+        }
+
+        private void Prepare(Game g, HashSet<int> done)
+        {
+            if (!done.Add(g.AppId) || BeforeUpdate == null) return;
+            try { BeforeUpdate(g); }
+            catch (Exception ex) { Log.Error("Preparar " + g.Name, ex); }
+        }
+
+        private void WaitForLogin(int run)
+        {
+            // Las órdenes enviadas antes de iniciar sesión se pueden perder.
+            var end = DateTime.UtcNow + TimeSpan.FromMinutes(3);
+            while (!IsLoggedIn())
+            {
+                if (Stopped(run)) return;
+                if (DateTime.UtcNow > end) throw new TimeoutException("Steam no ha iniciado sesión. Ábrelo y vuelve a intentarlo.");
+                Thread.Sleep(1000);
+            }
+        }
+
+        /// <summary>Manda un juego a Steam y espera a que termine con él.</summary>
+        private void UpdateOne(Game g, int run)
+        {
+            Ask(new[] { g }, Kind.Update);
+            bool active;
+            lock (_sync) active = _activity.IsBusy(g.AppId) && !_activity.IsPaused(g.AppId);
+            // Lo que ya está en marcha no necesita la orden, que además puede abrir la ventana de Steam.
+            if (!active) SteamWindow.RunHidden(() => Run("\"steam://validate/" + g.AppId + "\""));
+
+            var asked = DateTime.UtcNow;
+            var alive = DateTime.UtcNow;
+            int quiet = 0;
+            while (true)
+            {
+                Thread.Sleep(1000);
+                if (IsSteamRunning()) alive = DateTime.UtcNow;
+                else if (DateTime.UtcNow - alive > RestartGrace) throw new InvalidOperationException("Steam se cerró antes de terminar.");
+                lock (_sync)
+                {
+                    if (run != _run) return;
+                    _activity.Poll();
+                    bool seen = _activity.WasSeen(g.AppId);
+                    quiet = _activity.IsBusy(g.AppId) ? 0 : quiet + 1;
+                    if ((seen && quiet >= 4) || (!seen && DateTime.UtcNow - asked > TimeSpan.FromMinutes(3)))
                     {
                         Request r;
-                        if (_requested.TryGetValue(g.AppId, out r)) r.At = DateTime.UtcNow;
+                        if (_requested.TryGetValue(g.AppId, out r)) { _requested.Remove(g.AppId); _finished[g.AppId] = r; }
+                        return;
                     }
                 }
             }
+        }
+
+        // ---------------- Memoria entre sesiones ----------------
+
+        private void SaveState()
+        {
+            var s = new SessionState { OpenedByUs = _openedByUs, CloseAfterGame = _closeAfterGame };
+            foreach (var kv in _requested) s.Requested.Add(new SessionState.Item { Id = kv.Key, Name = kv.Value.Name, Kind = kv.Value.Kind.ToString() });
+            foreach (var g in _queue) s.Queue.Add(new SessionState.Item { Id = g.AppId, Name = g.Name });
+            foreach (var g in _paused) s.Paused.Add(new SessionState.Item { Id = g.AppId, Name = g.Name });
+            s.Playing.AddRange(_playing);
+            if (!s.IsEmpty) SteamIdentity(s);
+            string json = s.IsEmpty ? "" : s.ToJson();
+            if (json == _savedState) return;
+            _savedState = json;
+            try
+            {
+                if (json.Length == 0) File.Delete(_statePath);
+                else File.WriteAllText(_statePath, json, Encoding.UTF8);
+            }
+            catch (IOException ex) { Log.Error("Guardar session.json", ex); }
+        }
+
+        /// <summary>Guarda lo pendiente ahora mismo (al salir).</summary>
+        public void SaveNow() { lock (_sync) SaveState(); }
+
+        private static void SteamIdentity(SessionState s)
+        {
+            foreach (var p in Process.GetProcessesByName("steam"))
+            {
+                try { s.SteamPid = p.Id; s.SteamStart = p.StartTime.ToUniversalTime().Ticks; }
+                catch (Exception ex) { Log.Error("Identificar Steam", ex); }
+                p.Dispose();
+            }
+        }
+
+        /// <summary>Juegos externos por id, para volver a vigilarlos.</summary>
+        public Func<int, Game> FindExternal;
+
+        private void Restore()
+        {
+            var s = SessionState.Load(_statePath);
+            if (s.IsEmpty) return;
+            var now = new SessionState();
+            SteamIdentity(now);
+            bool same = now.SteamPid != 0 && now.SteamPid == s.SteamPid && now.SteamStart == s.SteamStart;
+            var installed = SteamLibrary.Scan(_steamPath);
+            var again = new List<Game>();
+            lock (_sync)
+            {
+                _activity.Poll();
+                foreach (var i in s.Paused) { var g = installed.Find(x => x.AppId == i.Id); if (g != null) _paused.Add(g); }
+                if (same)
+                {
+                    _openedByUs = s.OpenedByUs;
+                    _closeAfterGame = s.CloseAfterGame;
+                    _lastAlive = _idleSince = DateTime.UtcNow;
+                }
+                foreach (var i in s.Requested)
+                {
+                    Kind kind;
+                    if (!Enum.TryParse(i.Kind, out kind)) continue;
+                    if (same) _requested[i.Id] = new Request { Kind = kind, Name = i.Name, At = DateTime.UtcNow };
+                    else if (kind == Kind.Update)
+                    {
+                        var g = installed.Find(x => x.AppId == i.Id);
+                        if (g != null && g.UpdatePending) _paused.Add(g);
+                    }
+                }
+                foreach (var i in s.Queue)
+                {
+                    var g = installed.Find(x => x.AppId == i.Id);
+                    if (g == null || _paused.Exists(x => x.AppId == g.AppId)) continue;
+                    if (same) again.Add(g); else _paused.Add(g);
+                }
+            }
+            foreach (int id in s.Playing)
+            {
+                var g = installed.Find(x => x.AppId == id) ?? (FindExternal != null ? FindExternal(id) : null);
+                if (g != null && IsRunning(g)) StartWatch(g);
+                else if (g != null)
+                {
+                    lock (_sync) if (same && g.IsSteam && _openedByUs && _settings.CloseSteamOnGameExit) _closeAfterGame = true; // se cerró entretanto
+                    var h = GameExited;
+                    if (h != null) h(g, true);
+                }
+            }
+            Log.Info("Sesión anterior retomada" + (same ? "." : " (Steam ya no es el mismo)."));
+            if (again.Count > 0)
+            {
+                List<Game> paused;
+                lock (_sync) { paused = new List<Game>(_paused); _paused.Clear(); }
+                Enqueue(again, false);
+                lock (_sync) _paused.AddRange(paused);
+            }
+            RaiseQueue();
         }
         private static bool IsLoggedIn()
         {
@@ -399,6 +668,7 @@ namespace Steamnt.Launcher
         public void Shutdown()
         {
             if (!IsSteamRunning()) return;
+            _closingUntil = DateTime.UtcNow.AddSeconds(30);
             Process.Start(new ProcessStartInfo(SteamExe, "-shutdown") { UseShellExecute = false }).Dispose();
         }
 
@@ -423,7 +693,7 @@ namespace Steamnt.Launcher
             while (true)
             {
                 Thread.Sleep(seen ? 5000 : 2000);
-                bool running = AnyProcessInDir(game.InstallDir);
+                bool running = IsRunning(game);
                 if (!seen)
                 {
                     if (running)
@@ -443,7 +713,7 @@ namespace Steamnt.Launcher
                 {
                     // Segunda comprobación: hay lanzadores que cierran y abren otro proceso.
                     Thread.Sleep(8000);
-                    if (AnyProcessInDir(game.InstallDir)) continue;
+                    if (IsRunning(game)) continue;
 
                     var h = GameExited;
                     if (h != null) h(game, true);
@@ -459,16 +729,22 @@ namespace Steamnt.Launcher
             if (h != null) h(g);
         }
 
-        public static bool AnyProcessInDir(string dir)
+        public static bool IsRunning(Game g) { return AnyProcess(g.InstallDir, g.WatchExe); }
+
+        public static bool AnyProcessInDir(string dir) { return AnyProcess(dir, null); }
+
+        private static bool AnyProcess(string dir, string exe)
         {
-            if (string.IsNullOrEmpty(dir)) return false;
-            string prefix = Path.GetFullPath(dir).TrimEnd('\\') + "\\";
+            if (string.IsNullOrEmpty(dir) && string.IsNullOrEmpty(exe)) return false;
+            string prefix = string.IsNullOrEmpty(dir) ? null : Path.GetFullPath(dir).TrimEnd('\\') + "\\";
             foreach (var p in Process.GetProcesses())
             {
                 try
                 {
                     string path = GetImagePath(p.Id);
-                    if (path != null && path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (path == null) continue;
+                    if (prefix != null && path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (exe != null && path.Equals(exe, StringComparison.OrdinalIgnoreCase)) return true;
                 }
                 finally { p.Dispose(); }
             }

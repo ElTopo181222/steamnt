@@ -42,7 +42,6 @@ namespace Steamnt.UI
         private readonly ToolStripComboBox _filter;
         private readonly ToolStripMenuItem _playMenu;
         private readonly ToolStripButton _updateAll;
-        private bool _requestingUpdate;
         private readonly ToolStripStatusLabel _status;
         private readonly ToolStripStatusLabel _mem;
         private readonly System.Windows.Forms.Timer _memTimer;
@@ -267,6 +266,7 @@ namespace Steamnt.UI
             {
                 _launcher.Finished += r => UI(() => OnFinished(r));
                 _launcher.ActivityChanged += list => UI(() => OnActivity(list));
+                _launcher.QueueFailed += ex => UI(() => { LoadLibrary(false); ShowError("No se pudo actualizar", ex); });
                 _launcher.GameStarted += g => UI(() => SetStatus("Jugando a " + g.Name));
                 _launcher.GameExited += (g, detected) => UI(() => OnGameExited(g, detected));
             }
@@ -790,26 +790,12 @@ namespace Steamnt.UI
 
         private void RunUpdate(List<Game> games, bool job)
         {
-            if (_launcher == null || _requestingUpdate || _moving) return;
-            _requestingUpdate = true;
+            if (_launcher == null) return;
+            if (_moving) { SetStatus("Espera a que termine de moverse el juego."); return; }
             string what = job ? "todos los juegos" : games.Count == 1 ? games[0].Name : games.Count + " juegos";
-            SetStatus(SteamLauncher.IsSteamRunning() ? "Solicitando actualización de " + what + "…" : "Abriendo Steam para actualizar " + what + "…");
-
-            var t = new Thread(() =>
-            {
-                try
-                {
-                    if (job) _launcher.UpdateEverything(games); else _launcher.Update(games);
-                    UI(() => { _requestingUpdate = false; SetStatus("Steam está verificando y actualizando " + what + "."); });
-                }
-                catch (Exception ex)
-                {
-                    UI(() => { _requestingUpdate = false; ShowError("No se pudo actualizar", ex); });
-                }
-            }) { IsBackground = true, Name = "update" };
-            t.Start();
+            SetStatus((SteamLauncher.IsSteamRunning() ? "En la cola: " : "Abriendo Steam para actualizar ") + what + "…");
+            _launcher.Enqueue(games, job);
         }
-
         private void UpdateWithSteamCmd()
         {
             var g = Selected;
