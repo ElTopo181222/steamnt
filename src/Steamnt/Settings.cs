@@ -20,6 +20,11 @@ namespace Steamnt
         public bool TrayHintShown = false;
         public bool Notifications = true;
         public bool GridView = false;
+        public int SortColumn = 5;            // columna de la lista: última partida
+        public bool SortDescending = true;
+        public string Hotkey = "Ctrl+Alt+S";
+        public bool Gamepad = true;
+        public bool CheckSelfUpdate = true;
         public int CheckUpdatesHours = 6;
         public bool ScheduledUpdate = false;
         public string ScheduledTime = "04:00";
@@ -57,7 +62,12 @@ namespace Steamnt
             if (map.TryGetValue("TrayHintShown", out v)) s.TrayHintShown = ParseBool(v, false);
             if (map.TryGetValue("Notifications", out v)) s.Notifications = ParseBool(v, true);
             if (map.TryGetValue("GridView", out v)) s.GridView = ParseBool(v, false);
+            if (map.TryGetValue("SortDescending", out v)) s.SortDescending = ParseBool(v, true);
+            if (map.TryGetValue("Hotkey", out v)) s.Hotkey = v;
+            if (map.TryGetValue("Gamepad", out v)) s.Gamepad = ParseBool(v, true);
+            if (map.TryGetValue("CheckSelfUpdate", out v)) s.CheckSelfUpdate = ParseBool(v, true);
             int n;
+            if (map.TryGetValue("SortColumn", out v) && int.TryParse(v, out n) && n >= 0 && n <= 5) s.SortColumn = n;
             if (map.TryGetValue("CheckUpdatesHours", out v) && int.TryParse(v, out n) && n >= 0) s.CheckUpdatesHours = n;
             if (map.TryGetValue("ScheduledUpdate", out v)) s.ScheduledUpdate = ParseBool(v, false);
             TimeSpan time;
@@ -90,6 +100,12 @@ namespace Steamnt
             sb.AppendLine("TrayHintShown=" + Str(TrayHintShown));
             sb.AppendLine("Notifications=" + Str(Notifications));
             sb.AppendLine("GridView=" + Str(GridView));
+            sb.AppendLine("SortColumn=" + SortColumn);
+            sb.AppendLine("SortDescending=" + Str(SortDescending));
+            sb.AppendLine("# Atajo global para abrir steamn't y buscar (vacío = ninguno).");
+            sb.AppendLine("Hotkey=" + Hotkey);
+            sb.AppendLine("Gamepad=" + Str(Gamepad));
+            sb.AppendLine("CheckSelfUpdate=" + Str(CheckSelfUpdate));
             sb.AppendLine("# Cada cuántas horas buscar actualizaciones con Steam cerrado (0 = nunca). Necesita SteamCMD.");
             sb.AppendLine("CheckUpdatesHours=" + CheckUpdatesHours);
             sb.AppendLine("# Actualización diaria a una hora fija (HH:mm); steamn't debe estar abierto.");

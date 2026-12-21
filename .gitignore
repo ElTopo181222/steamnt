@@ -5,5 +5,10 @@ bin/
 steamnt.ini
 games.json*
 library.json
+external.json*
+session.json
+sessions.json*
+profile.json*
+partidas/
 *.log
 *.log.old

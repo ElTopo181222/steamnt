@@ -119,6 +119,9 @@ namespace Steamnt.UI
 
         public Game Game { get { return _game; } }
 
+        /// <summary>Dato adicional al final de la línea (logros).</summary>
+        public string Extra;
+
         public void SetGame(Game game, string heroPath, Bitmap fallback)
         {
             bool sameBg = _game != null && game != null && _game.AppId == game.AppId && _bg != null;
@@ -139,7 +142,8 @@ namespace Steamnt.UI
                 Play.Enabled = !game.Updating;
                 Play.Invalidate();
                 Folder.Enabled = game.Installed;
-                UpdateGame.Enabled = game.Installed && !game.Updating;
+                UpdateGame.Enabled = game.IsSteam && game.Installed && !game.Updating;
+                StorePage.Enabled = game.IsSteam;
             }
             Invalidate();
         }
@@ -208,6 +212,8 @@ namespace Steamnt.UI
             if (_game.Installed && _game.SizeOnDisk > 0) parts.Add(Meta(MainForm.FormatSize(_game.SizeOnDisk)));
             if (_game.PlaytimeMinutes > 0) parts.Add(Meta(MainForm.FormatPlaytime(_game.PlaytimeMinutes) + " jugadas"));
             if (_game.LastPlayed.HasValue) parts.Add(Meta("Última partida " + _game.LastPlayed.Value.ToString("dd/MM/yyyy")));
+            if (!string.IsNullOrEmpty(Extra)) parts.Add(Meta(Extra));
+            if (!_game.IsSteam) parts.Add(Meta(_game.Source));
             if (!_game.Mine && !string.IsNullOrEmpty(_game.Owner))
                 parts.Add(new KeyValuePair<string, Color>("Familia · " + _game.Owner, Theme.Family));
 

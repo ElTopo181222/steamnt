@@ -16,7 +16,8 @@ namespace Steamnt.UI
         private readonly Size _cover;
         private readonly int _gap, _caption;
         private List<Game> _games = new List<Game>();
-        private int _selected = -1, _hover = -1;
+        private readonly HashSet<int> _sel = new HashSet<int>(); // AppIds marcados
+        private int _selected = -1, _anchor = -1, _hover = -1;   // índices: el activo, el origen de Mayús y el señalado
 
         private readonly Func<int, Size, Bitmap> _load; // se llama en otro hilo; null si no hay portada
         private readonly Dictionary<int, Bitmap> _covers = new Dictionary<int, Bitmap>();
@@ -25,7 +26,7 @@ namespace Steamnt.UI
         private readonly HashSet<int> _queued = new HashSet<int>();
         private bool _loading;
 
-        public event Action<Game> SelectionChanged;
+        public event Action<ICollection<int>, int> SelectionChanged; // marcados y activo
         public event Action Activated;
         public Func<Game, bool> IsFavorite = g => false;
         public Func<int, Bitmap> Fallback = id => null; // miniatura horizontal ya cargada
@@ -46,11 +47,14 @@ namespace Steamnt.UI
         private int Columns { get { return Math.Max(1, (ClientSize.Width - _gap) / (_cover.Width + _gap)); } }
         private int RowHeight { get { return _cover.Height + _caption + _gap; } }
 
-        public void SetGames(List<Game> games, Game selected)
+        public void SetGames(List<Game> games, IEnumerable<int> marked, Game selected)
         {
+            _sel.Clear();
+            _sel.UnionWith(marked);
             _games = games;
             _hover = -1;
             _selected = selected != null ? games.FindIndex(g => g.AppId == selected.AppId) : -1;
+            _anchor = _selected;
             UpdateScroll();
             Invalidate();
         }
@@ -80,57 +84,101 @@ namespace Steamnt.UI
             return -1;
         }
 
-        public void RevealSelected() { SelectIndex(_selected, true); }
+        public void RevealSelected() { Reveal(_selected); }
 
-        private void SelectIndex(int i, bool reveal)
+        private void Reveal(int i)
         {
             if (i < 0 || i >= _games.Count) return;
-            if (reveal)
-            {
-                var c = CellAt(i);
-                int y = -AutoScrollPosition.Y;
-                if (c.Top < 0) AutoScrollPosition = new Point(0, y + c.Top - _gap);
-                else if (c.Bottom > ClientSize.Height) AutoScrollPosition = new Point(0, y + c.Bottom - ClientSize.Height + _gap);
-            }
+            var c = CellAt(i);
+            int y = -AutoScrollPosition.Y;
+            if (c.Top < 0) AutoScrollPosition = new Point(0, y + c.Top - _gap);
+            else if (c.Bottom > ClientSize.Height) AutoScrollPosition = new Point(0, y + c.Bottom - ClientSize.Height + _gap);
             Invalidate();
-            if (i == _selected) return;
+        }
+
+        /// <summary>Marca como en el Explorador: Ctrl alterna y Mayús extiende desde el último clic normal.</summary>
+        private void SelectIndex(int i, bool ctrl, bool shift)
+        {
+            if (i < 0 || i >= _games.Count) return;
+            int id = _games[i].AppId;
+            if (shift && _anchor >= 0)
+            {
+                if (!ctrl) _sel.Clear();
+                for (int k = Math.Min(_anchor, i); k <= Math.Min(_games.Count - 1, Math.Max(_anchor, i)); k++) _sel.Add(_games[k].AppId);
+            }
+            else if (ctrl)
+            {
+                if (_sel.Contains(id) && _sel.Count > 1) _sel.Remove(id); else _sel.Add(id);
+                _anchor = i;
+            }
+            else
+            {
+                if (i == _selected && _sel.Count == 1 && _sel.Contains(id)) return;
+                _sel.Clear();
+                _sel.Add(id);
+                _anchor = i;
+            }
+            SetActive(_sel.Contains(id) ? i : _games.FindIndex(g => _sel.Contains(g.AppId)));
+        }
+
+        private void SetActive(int i)
+        {
             _selected = i;
+            Invalidate();
             var h = SelectionChanged;
-            if (h != null) h(_games[i]);
+            if (h != null) h(_sel, _games[i].AppId);
+        }
+
+        /// <summary>Mueve la selección con una tecla de dirección. Devuelve false si la tecla no es de navegación.</summary>
+        public bool Navigate(Keys key, bool shift)
+        {
+            int cols = Columns, page = Math.Max(1, ClientSize.Height / RowHeight) * cols, last = _games.Count - 1, i = Math.Max(0, _selected);
+            switch (key)
+            {
+                case Keys.Left: i--; break;
+                case Keys.Right: i++; break;
+                case Keys.Up: i -= cols; break;
+                case Keys.Down: i = Math.Min(last, i + cols); break;
+                case Keys.PageUp: i = Math.Max(0, i - page); break;
+                case Keys.PageDown: i = Math.Min(last, i + page); break;
+                case Keys.Home: i = 0; break;
+                case Keys.End: i = last; break;
+                default: return false;
+            }
+            SelectIndex(i, false, shift);
+            Reveal(i);
+            return true;
         }
 
         protected override bool IsInputKey(Keys k)
         {
             switch (k)
             {
-                case Keys.Left: case Keys.Right: case Keys.Up: case Keys.Down: case Keys.Enter: return true;
+                case Keys.Left: case Keys.Right: case Keys.Up: case Keys.Down: case Keys.Enter:
+                case Keys.Shift | Keys.Left: case Keys.Shift | Keys.Right: case Keys.Shift | Keys.Up: case Keys.Shift | Keys.Down: return true;
                 default: return base.IsInputKey(k);
             }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
-            int cols = Columns, page = Math.Max(1, ClientSize.Height / RowHeight) * cols, i = Math.Max(0, _selected);
-            switch (e.KeyCode)
+            if (e.KeyCode == Keys.Enter) { if (_selected >= 0 && Activated != null) Activated(); }
+            else if (e.Control && e.KeyCode == Keys.A && _games.Count > 0)
             {
-                case Keys.Left: SelectIndex(i - 1, true); break;
-                case Keys.Right: SelectIndex(i + 1, true); break;
-                case Keys.Up: SelectIndex(i - cols, true); break;
-                case Keys.Down: SelectIndex(Math.Min(_games.Count - 1, i + cols), true); break;
-                case Keys.PageUp: SelectIndex(Math.Max(0, i - page), true); break;
-                case Keys.PageDown: SelectIndex(Math.Min(_games.Count - 1, i + page), true); break;
-                case Keys.Home: SelectIndex(0, true); break;
-                case Keys.End: SelectIndex(_games.Count - 1, true); break;
-                case Keys.Enter: if (_selected >= 0 && Activated != null) Activated(); break;
-                default: base.OnKeyDown(e); return;
+                foreach (var g in _games) _sel.Add(g.AppId);
+                SetActive(Math.Max(0, _selected));
             }
+            else if (!Navigate(e.KeyCode, e.Shift)) { base.OnKeyDown(e); return; }
             e.Handled = true;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             Focus();
-            SelectIndex(HitTest(e.Location), false); // también con el botón derecho, antes del menú
+            int i = HitTest(e.Location);
+            // El botón derecho sobre algo ya marcado conserva la selección para el menú.
+            if (e.Button == MouseButtons.Right && i >= 0 && _sel.Contains(_games[i].AppId)) SetActive(i);
+            else SelectIndex(i, e.Button == MouseButtons.Left && ModifierKeys.HasFlag(Keys.Control), e.Button == MouseButtons.Left && ModifierKeys.HasFlag(Keys.Shift));
             base.OnMouseDown(e);
         }
 
@@ -191,8 +239,9 @@ namespace Steamnt.UI
                     using (var br = new SolidBrush(Color.FromArgb(130, Theme.Bg))) g.FillRectangle(br, r);
 
                 if (game.Live != null) Theme.DrawProgress(g, new Rectangle(r.X, r.Bottom - 6, r.Width, 6), game.Live);
-                if (i == _selected || i == _hover)
-                    using (var p = new Pen(i == _selected ? Theme.Accent : Theme.Muted, i == _selected ? 3 : 1))
+                bool marked = _sel.Contains(game.AppId);
+                if (marked || i == _hover)
+                    using (var p = new Pen(marked ? Theme.Accent : Theme.Muted, marked ? 3 : 1))
                         g.DrawRectangle(p, r);
 
                 var nr = new Rectangle(r.X, r.Bottom + 5, r.Width, _caption / 2);

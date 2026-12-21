@@ -16,6 +16,7 @@ namespace Steamnt.Launcher
         public string Text;
         public bool Failed;
         public bool Job; // venía de la actualización programada
+        public List<int> Updated = new List<int>();
     }
 
     /// <summary>Arranca Steam en modo mínimo, lanza juegos y vigila cuándo terminan.</summary>
@@ -218,6 +219,7 @@ namespace Steamnt.Launcher
             var added = new List<string>();
             var removed = new List<string>();
             var failed = new List<string>();
+            var ids = new List<int>();
             foreach (var kv in _finished)
             {
                 Game g;
@@ -227,7 +229,7 @@ namespace Steamnt.Launcher
                 else if (!present) continue; // instalación cancelada
                 else if (error != null || g.UpdatePending) failed.Add(kv.Value.Name + (error != null ? " (" + error + ")" : ""));
                 else if (kv.Value.Kind == Kind.Install) added.Add(kv.Value.Name);
-                else updated.Add(kv.Value.Name);
+                else { updated.Add(kv.Value.Name); ids.Add(kv.Key); }
             }
 
             var text = new List<string>();
@@ -237,7 +239,7 @@ namespace Steamnt.Launcher
             if (removed.Count > 0) text.Add("Desinstalado: " + string.Join(", ", removed) + ".");
             if (_job && text.Count == 0) text.Add("Todos los juegos están al día.");
 
-            var report = new UpdateReport { Text = string.Join(" ", text), Failed = failed.Count > 0, Job = _job };
+            var report = new UpdateReport { Text = string.Join(" ", text), Failed = failed.Count > 0, Job = _job, Updated = ids };
             close = wantClose && failed.Count == 0;
             _finished.Clear();
             _closeAfterGame = _job = false;

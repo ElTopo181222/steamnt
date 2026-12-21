@@ -1,5 +1,6 @@
-using Microsoft.Win32;
+using System.IO;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace Steamnt
 {
@@ -33,10 +34,20 @@ namespace Steamnt
             }
         }
 
-        /// <summary>Si el exe cambió de sitio, actualiza la ruta guardada.</summary>
+        /// <summary>Si el exe guardado ya no existe, o esta es la copia instalada, apunta a este.</summary>
         public static void Refresh()
         {
-            if (IsEnabled) Set(true);
+            string saved;
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) saved = k != null ? k.GetValue(ValueName) as string : null;
+            if (NeedsRefresh(saved, Command, Installer.IsInstalled)) Set(true);
+        }
+
+        /// <summary>Una copia suelta no debe quitarle el inicio automático a la que lo tiene.</summary>
+        internal static bool NeedsRefresh(string saved, string command, bool installed)
+        {
+            if (saved == null || saved == command) return false;
+            string[] parts = saved.Split('"');
+            return installed || !File.Exists(parts.Length > 1 ? parts[1] : saved);
         }
     }
 }

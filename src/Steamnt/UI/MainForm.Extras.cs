@@ -13,7 +13,7 @@ using Steamnt.Updates;
 
 namespace Steamnt.UI
 {
-    /// <summary>Bandeja, notificaciones, progreso, búsqueda de versiones, programación y organización de juegos.</summary>
+    /// <summary>Bandeja, notificaciones, progreso, búsqueda de versiones, programación, filtros, mover y cuadrícula.</summary>
     public sealed partial class MainForm
     {
         private const string CategoryPrefix = "# ";
@@ -44,17 +44,19 @@ namespace Steamnt.UI
         {
             var menu = new ContextMenuStrip { Renderer = Theme.Renderer, Font = Theme.Ui };
             menu.Items.Add("Abrir steamn't", null, delegate { ShowFromTray(); });
-            menu.Items.Add(new ToolStripSeparator());
+            var first = new ToolStripSeparator();
+            menu.Items.Add(first);
             menu.Items.Add("Buscar actualizaciones", null, delegate { CheckUpdates(true); });
             var all = menu.Items.Add("Actualizar todo", null, delegate { UpdateGames(Pending()); });
             menu.Items.Add("Cerrar Steam", null, delegate { CloseSteam(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Salir", null, delegate { ExitApp(); });
-            menu.Opening += delegate { all.Enabled = Pending().Count > 0; };
+            menu.Items.Insert(menu.Items.IndexOf(first) + 1, new ToolStripMenuItem("Cola de actualizaciones…", null, delegate { ShowFromTray(); OpenQueue(); }));
+            menu.Opening += delegate { all.Enabled = Pending().Count > 0; FillTrayGames(menu, first); };
 
             _tray = new NotifyIcon { Icon = Icon ?? SystemIcons.Application, Text = "steamn't", ContextMenuStrip = menu, Visible = true };
             _tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
-            _tray.BalloonTipClicked += delegate { ShowFromTray(); };
+            _tray.BalloonTipClicked += delegate { if (_balloonAction != null) _balloonAction(); else ShowFromTray(); };
         }
 
         private void ShowFromTray()
@@ -104,10 +106,11 @@ namespace Steamnt.UI
             if (!e.Cancel && _tray != null) _tray.Visible = false;
         }
 
-        private void Notify(string title, string text, bool error)
+        private void Notify(string title, string text, bool error, Action click = null)
         {
             if (_tray == null || !_settings.Notifications || text.Length == 0) return;
             if (text.Length > 250) text = text.Substring(0, 249) + "…";
+            _balloonAction = click;
             _tray.ShowBalloonTip(8000, title, text, error ? ToolTipIcon.Warning : ToolTipIcon.Info);
         }
 
@@ -135,6 +138,7 @@ namespace Steamnt.UI
             foreach (var g in _games) ApplyLive(g);
 
             bool changed = before.Count != _live.Count || _live.Any(kv => !before.ContainsKey(kv.Key) || before[kv.Key].Paused != kv.Value.Paused);
+            RefreshQueue();
             if (changed) { RefreshPending(); UpdateDetails(); }
             else if (_details.Game != null && _details.Game.Live != null) _details.Invalidate();
             if (Visible) { if (_grid.Visible) _grid.Invalidate(); else _list.Invalidate(); }
@@ -168,7 +172,10 @@ namespace Steamnt.UI
         {
             LoadLibrary(false);
             SetStatus(r.Text);
-            Notify(r.Failed ? "Actualización sin completar" : "Steam ha terminado", r.Text, r.Failed);
+            // Con un solo juego actualizado, al pulsar el aviso se abren sus notas de parche.
+            var one = !r.Failed && r.Updated.Count == 1 ? _games.FirstOrDefault(g => g.AppId == r.Updated[0]) : null;
+            Notify(r.Failed ? "Actualización sin completar" : "Steam ha terminado", r.Text + (one != null ? " Pulsa para ver sus novedades." : ""), r.Failed,
+                one != null ? (Action)(() => { ShowFromTray(); OpenNews(one); }) : null);
             if (!r.Job) return;
             bool off = _shutdownAfterJob;
             _shutdownAfterJob = false;
@@ -246,6 +253,7 @@ namespace Steamnt.UI
                 RunSchedule(now);
                 return;
             }
+            if (_settings.CheckSelfUpdate && (now - _lastSelfCheck).TotalHours >= 24) CheckSelf(false);
             // Con Steam abierto, sus manifiestos ya reflejan lo pendiente.
             if (_settings.CheckUpdatesHours > 0 && (now - _lastCheck).TotalHours >= _settings.CheckUpdatesHours && !SteamLauncher.IsSteamRunning())
                 CheckUpdates(false);
@@ -277,104 +285,7 @@ namespace Steamnt.UI
             RunUpdate(Pending(), true);
         }
 
-        private void EditSchedule(ToolStripMenuItem item)
-        {
-            string v = InputDialog.Show(this, "Actualización programada", "Hora diaria (HH:mm). steamn't debe estar abierto, aunque sea en la bandeja:", _settings.ScheduledTime);
-            if (v == null) return;
-            TimeSpan at;
-            if (!Settings.TryParseTime(v, out at))
-            {
-                MessageBox.Show(this, "Hora no válida. Ejemplo: 04:00", "steamn't", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-            _settings.ScheduledTime = at.ToString(@"hh\:mm");
-            _settings.ScheduledLastRun = "";
-            _settings.Save();
-            item.Text = "Hora: " + _settings.ScheduledTime + "…";
-        }
-
-        // ---------------- Menús ----------------
-
-        private void AddExtraOptions(ToolStripDropDownButton options)
-        {
-            options.DropDownItems.Add(Check("Seguir en la bandeja al cerrar", _settings.CloseToTray, v => _settings.CloseToTray = v));
-            options.DropDownItems.Add(Check("Notificaciones", _settings.Notifications, v => _settings.Notifications = v));
-
-            var plan = new ToolStripMenuItem("Actualización programada");
-            plan.DropDown.Renderer = Theme.Renderer;
-            var time = new ToolStripMenuItem("Hora: " + _settings.ScheduledTime + "…");
-            time.Click += delegate { EditSchedule(time); };
-            plan.DropDownItems.Add(Check("Actualizar todo cada día", _settings.ScheduledUpdate, v =>
-            {
-                _settings.ScheduledUpdate = v;
-                _settings.ScheduledLastRun = "";
-            }));
-            plan.DropDownItems.Add(time);
-            plan.DropDownItems.Add(Check("Apagar el PC al terminar", _settings.ScheduledShutdown, v => _settings.ScheduledShutdown = v));
-            options.DropDownItems.Add(plan);
-        }
-
-        private ToolStripMenuItem Check(string text, bool value, Action<bool> set)
-        {
-            var item = new ToolStripMenuItem(text) { CheckOnClick = true, Checked = value };
-            item.CheckedChanged += delegate { set(item.Checked); _settings.Save(); };
-            return item;
-        }
-
-        /// <summary>Añade al menú contextual lo que depende del juego. Se rehace cada vez que se abre.</summary>
-        private void FillGameMenu(ToolStripItemCollection items, Game g)
-        {
-            var p = _prefs.Get(g.AppId);
-            items.Add(new ToolStripMenuItem("Favorito", null, delegate { EditPref(g, x => x.Favorite = !x.Favorite); }) { Checked = p.Favorite });
-
-            var cats = new ToolStripMenuItem("Categorías");
-            cats.DropDown.Renderer = Theme.Renderer;
-            foreach (string c in _prefs.AllCategories())
-            {
-                string cat = c;
-                bool on = p.Categories.Contains(cat, StringComparer.CurrentCultureIgnoreCase);
-                cats.DropDownItems.Add(new ToolStripMenuItem(cat.Replace("&", "&&"), null, delegate
-                {
-                    EditPref(g, x => { if (on) x.Categories.RemoveAll(n => n.Equals(cat, StringComparison.CurrentCultureIgnoreCase)); else x.Categories.Add(cat); });
-                }) { Checked = on });
-            }
-            if (cats.DropDownItems.Count > 0) cats.DropDownItems.Add(new ToolStripSeparator());
-            cats.DropDownItems.Add("Nueva…", null, delegate
-            {
-                string name = InputDialog.Show(this, "Nueva categoría", "Nombre de la categoría para " + g.Name + ":", "");
-                if (string.IsNullOrWhiteSpace(name)) return;
-                name = name.Trim();
-                string existing = _prefs.AllCategories().FirstOrDefault(c => c.Equals(name, StringComparison.CurrentCultureIgnoreCase)) ?? name;
-                EditPref(g, x => { if (!x.Categories.Contains(existing)) x.Categories.Add(existing); });
-            });
-            items.Add(cats);
-            items.Add(new ToolStripMenuItem("Oculto", null, delegate { EditPref(g, x => x.Hidden = !x.Hidden); }) { Checked = p.Hidden });
-            items.Add(new ToolStripMenuItem("Opciones de lanzamiento…", null, delegate { EditLaunchOptions(g); }) { Checked = p.LaunchOptions.Length > 0 });
-            if (!g.Installed) return;
-
-            items.Add(new ToolStripSeparator());
-            var move = new ToolStripMenuItem("Mover a");
-            move.DropDown.Renderer = Theme.Renderer;
-            foreach (string lib in SteamLibrary.GetLibraryFolders(_steamPath))
-            {
-                if (lib.Equals(g.LibraryPath, StringComparison.OrdinalIgnoreCase)) continue;
-                string dest = lib;
-                move.DropDownItems.Add(dest.Replace("&", "&&") + "  (" + FreeSpace(dest) + " libres)", null, delegate { MoveGame(g, dest); });
-            }
-            if (move.DropDownItems.Count == 0)
-                move.DropDownItems.Add(new ToolStripMenuItem("Crea otra biblioteca en Steam → Parámetros → Almacenamiento") { Enabled = false });
-            move.Enabled = !_moving && !g.Updating;
-            items.Add(move);
-            items.Add(new ToolStripMenuItem("Desinstalar…", null, delegate { UninstallGame(g); }) { Enabled = !_moving && !g.Updating });
-        }
-
-        private void EditPref(Game g, Action<GamePref> change)
-        {
-            _prefs.Edit(g.AppId, change);
-            RefreshFilters();
-            PopulateList();
-            Select(g.AppId);
-        }
+        // ---------------- Opciones de lanzamiento ----------------
 
         private void EditLaunchOptions(Game g)
         {
@@ -387,7 +298,7 @@ namespace Steamnt.UI
                     "steamn't", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            EditPref(g, x => x.LaunchOptions = v.Trim());
+            _prefs.Edit(g.AppId, x => x.LaunchOptions = v.Trim());
         }
 
         // ---------------- Filtros ----------------
@@ -481,6 +392,7 @@ namespace Steamnt.UI
 
         private Bitmap LoadPortrait(int appId, Size size)
         {
+            if (appId < 0) return null; // juego externo
             string path = Covers.FindPortrait(_steamPath, appId);
             if (path == null)
             {
@@ -504,7 +416,7 @@ namespace Steamnt.UI
         private void SyncGrid()
         {
             if (!_settings.GridView) return;
-            _grid.SetGames(_list.Items.Cast<ListViewItem>().Select(i => (Game)i.Tag).ToList(), Selected);
+            _grid.SetGames(_list.Items.Cast<ListViewItem>().Select(i => (Game)i.Tag).ToList(), SelectedGames.Select(g => g.AppId), Selected);
         }
     }
 }

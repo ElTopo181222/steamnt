@@ -11,7 +11,7 @@ $sources = Get-ChildItem (Join-Path $root 'src') -Recurse -Filter *.cs | ForEach
 & $csc /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 `
     /out:"$out\steamnt.exe" /win32icon:"$root\assets\steamnt.ico" `
     /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
-    /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll /r:System.Security.dll `
+    /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll /r:System.Security.dll /r:Microsoft.VisualBasic.dll `
     $sources
 if ($LASTEXITCODE -ne 0) { throw "Error de compilación ($LASTEXITCODE)" }
 Write-Host "OK -> $out\steamnt.exe"

@@ -9,7 +9,7 @@ try {
     $sources = Get-ChildItem (Join-Path $PSScriptRoot 'src'), (Join-Path $PSScriptRoot 'tests') -Recurse -Filter *.cs | ForEach-Object { $_.FullName }
     & $csc /nologo /target:exe /main:Steamnt.Tests.Runner /codepage:65001 /out:"$out\tests.exe" `
         /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
-        /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll /r:System.Security.dll `
+        /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll /r:System.Security.dll /r:Microsoft.VisualBasic.dll `
         $sources
     if ($LASTEXITCODE -ne 0) { throw "Error de compilación ($LASTEXITCODE)" }
     if ($Filter) { & "$out\tests.exe" $Filter } else { & "$out\tests.exe" }

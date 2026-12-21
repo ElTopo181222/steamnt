@@ -216,7 +216,7 @@ namespace Steamnt.Library
             return map.Values.ToList();
         }
 
-        private static DateTime UnixToLocal(long secs)
+        internal static DateTime UnixToLocal(long secs)
         {
             return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(secs).ToLocalTime();
         }

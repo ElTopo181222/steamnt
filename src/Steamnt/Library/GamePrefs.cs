@@ -14,12 +14,15 @@ namespace Steamnt.Library
         public bool Hidden { get; set; }
         public string LaunchOptions { get; set; }
         public List<string> Categories { get; set; }
+        public List<string> SaveFolders { get; set; }   // partidas que se copian antes de actualizar
+        public Launcher.GameProfile Profile { get; set; }
 
-        public GamePref() { LaunchOptions = ""; Categories = new List<string>(); }
+        public GamePref() { LaunchOptions = ""; Categories = new List<string>(); SaveFolders = new List<string>(); }
 
         internal bool IsEmpty
         {
-            get { return !Favorite && !Hidden && string.IsNullOrEmpty(LaunchOptions) && Categories.Count == 0; }
+            get { return !Favorite && !Hidden && string.IsNullOrEmpty(LaunchOptions) && Categories.Count == 0
+                && SaveFolders.Count == 0 && (Profile == null || Profile.IsEmpty); }
         }
     }
 
@@ -42,6 +45,7 @@ namespace Steamnt.Library
                     int id;
                     if (!int.TryParse(kv.Key, out id) || kv.Value == null) continue;
                     if (kv.Value.Categories == null) kv.Value.Categories = new List<string>();
+                    if (kv.Value.SaveFolders == null) kv.Value.SaveFolders = new List<string>();
                     if (kv.Value.LaunchOptions == null) kv.Value.LaunchOptions = "";
                     _map[id] = kv.Value;
                 }
@@ -58,17 +62,22 @@ namespace Steamnt.Library
         public GamePref Get(int appId)
         {
             GamePref p;
-            return _map.TryGetValue(appId, out p) ? p : None;
+            lock (_map) return _map.TryGetValue(appId, out p) ? p : None; // la cola de actualizaciones lee desde otro hilo
         }
 
         public void Edit(int appId, Action<GamePref> change)
         {
-            GamePref p;
-            if (!_map.TryGetValue(appId, out p)) p = _map[appId] = new GamePref();
-            change(p);
-            if (p.IsEmpty) _map.Remove(appId);
-            Save();
+            lock (_map)
+            {
+                GamePref p;
+                if (!_map.TryGetValue(appId, out p)) p = _map[appId] = new GamePref();
+                change(p);
+                if (p.IsEmpty) _map.Remove(appId);
+                Save();
+            }
         }
+
+        public void Remove(int appId) { lock (_map) if (_map.Remove(appId)) Save(); }
 
         public List<string> AllCategories()
         {

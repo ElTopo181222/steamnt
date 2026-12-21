@@ -40,8 +40,8 @@ namespace Steamnt.UI
         private readonly DetailsPanel _details;
         private readonly ToolStripTextBox _search;
         private readonly ToolStripComboBox _filter;
-        private readonly ToolStripMenuItem _playMenu;
-        private readonly ToolStripButton _updateAll;
+        private readonly ToolStripButton _updateAll, _gridButton, _queueButton;
+        private readonly ToolStripDropDownButton _sortButton;
         private readonly ToolStripStatusLabel _status;
         private readonly ToolStripStatusLabel _mem;
         private readonly System.Windows.Forms.Timer _memTimer;
@@ -50,8 +50,8 @@ namespace Steamnt.UI
         private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
         private readonly Size _thumb;
 
-        private int _sortColumn = ColLastPlayed;
-        private bool _sortDesc = true;
+        private int _sortColumn;
+        private bool _sortDesc;
         private int _hover = -1;
         private bool _fitting;
         private bool _minimizedForGame;
@@ -62,6 +62,8 @@ namespace Steamnt.UI
         public MainForm()
         {
             _settings = Settings.Load();
+            _sortColumn = _settings.SortColumn;
+            _sortDesc = _settings.SortDescending;
             _steamPath = SteamLocator.FindSteamPath();
             _launcher = _steamPath != null ? new SteamLauncher(_steamPath, _settings) : null;
             try { _account = _steamPath != null ? SteamAccount.Read(_steamPath) : null; } catch { _account = null; }
@@ -99,7 +101,7 @@ namespace Steamnt.UI
                 Dock = DockStyle.Fill,
                 View = View.Details,
                 FullRowSelect = true,
-                MultiSelect = false,
+                MultiSelect = true,
                 HideSelection = false,
                 OwnerDraw = true,
                 SmallImageList = _rowSizer,
@@ -120,42 +122,29 @@ namespace Steamnt.UI
             _list.MouseMove += (s, e) => { var hit = _list.HitTest(e.Location); SetHover(hit.Item != null ? hit.Item.Index : -1); };
             _list.MouseLeave += delegate { SetHover(-1); };
             _list.DoubleClick += delegate { MainAction(); };
-            _list.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { MainAction(); e.Handled = true; } };
-            _list.ColumnClick += OnColumnClick;
+            _list.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) { MainAction(); e.Handled = true; }
+                else if (e.Control && e.KeyCode == Keys.A) { foreach (ListViewItem i in _list.Items) i.Selected = true; e.Handled = e.SuppressKeyPress = true; }
+            };
+            _list.ColumnClick += (s, e) => SortBy(e.Column);
             _list.SelectedIndexChanged += delegate { _detailsTimer.Stop(); _detailsTimer.Start(); };
             _list.Resize += delegate { FitColumns(); };
             _list.ColumnWidthChanged += delegate { FitColumns(); };
             _list.HandleCreated += delegate { Theme.DarkScrollbars(_list); };
 
             var ctx = new ContextMenuStrip { Renderer = Theme.Renderer, Font = Theme.Ui };
-            _playMenu = new ToolStripMenuItem("Jugar", null, delegate { Play(); });
-            var folderMenu = new ToolStripMenuItem("Abrir carpeta", null, delegate { OpenFolder(); });
-            var updateMenu = new ToolStripMenuItem("Actualizar", null, delegate { UpdateSelected(); });
-            var cmdMenu = new ToolStripMenuItem("Actualizar con SteamCMD…", null, delegate { UpdateWithSteamCmd(); });
-            ctx.Items.Add(_playMenu);
-            ctx.Items.Add(updateMenu);
-            ctx.Items.Add(folderMenu);
-            ctx.Items.Add("Página de la tienda", null, delegate { OpenStorePage(); });
-            ctx.Items.Add(new ToolStripSeparator());
-            ctx.Items.Add(cmdMenu);
-            ctx.Items.Add(new ToolStripSeparator());
-            int fixedItems = ctx.Items.Count;
             ctx.Opening += (s, e) =>
             {
-                var g = Selected;
-                if (g == null) { e.Cancel = true; return; }
-                _playMenu.Text = g.Installed ? "Jugar" : "Instalar";
-                folderMenu.Enabled = cmdMenu.Enabled = g.Installed;
-                updateMenu.Enabled = g.Installed && !g.Updating;
-                while (ctx.Items.Count > fixedItems) ctx.Items[fixedItems].Dispose();
-                FillGameMenu(ctx.Items, g);
+                FillContext(ctx.Items);
+                e.Cancel = ctx.Items.Count == 0; // un menú que estaba vacío llega cancelado
             };
             _list.ContextMenuStrip = ctx;
 
             _grid = new GameGrid(scale, LoadPortrait) { Dock = DockStyle.Fill, Visible = false, ContextMenuStrip = ctx };
             _grid.IsFavorite = g => _prefs.Get(g.AppId).Favorite;
             _grid.Fallback = id => { Bitmap t; return _thumbs.TryGetValue(id, out t) ? t : null; };
-            _grid.SelectionChanged += g => Select(g.AppId);
+            _grid.SelectionChanged += SetSelection;
             _grid.Activated += MainAction;
             _grid.HandleCreated += delegate { Theme.DarkScrollbars(_grid); };
 
@@ -173,12 +162,12 @@ namespace Steamnt.UI
             _filter.ComboBox.BackColor = Theme.SurfaceAlt;
             _filter.ComboBox.ForeColor = Theme.Text;
             RefreshFilters();
-            _filter.SelectedIndexChanged += delegate { if (!_fillingFilters) PopulateList(); };
+            _filter.SelectedIndexChanged += delegate { if (!_fillingFilters) PopulateList(false); };
 
             _search = new ToolStripTextBox { AutoSize = false, Width = (int)(260 * scale), BorderStyle = BorderStyle.FixedSingle };
             _search.TextBox.BackColor = Theme.SurfaceAlt;
             _search.TextBox.ForeColor = Theme.Text;
-            _search.TextChanged += delegate { PopulateList(); };
+            _search.TextChanged += delegate { PopulateList(false); };
             _search.KeyDown += (s, e) => { if (e.KeyCode == Keys.Down) { FocusGames(); e.Handled = true; } };
 
             tools.Items.Add(new ToolStripLabel("Mostrar") { ForeColor = Theme.Muted });
@@ -187,48 +176,20 @@ namespace Steamnt.UI
             tools.Items.Add(_search);
             _updateAll = new ToolStripButton { DisplayStyle = ToolStripItemDisplayStyle.Text, ForeColor = Theme.Amber, Visible = false };
             _updateAll.Click += delegate { UpdateGames(Pending()); };
-            var gridButton = new ToolStripButton("Cuadrícula") { CheckOnClick = true, Checked = _settings.GridView, DisplayStyle = ToolStripItemDisplayStyle.Text };
-            gridButton.CheckedChanged += delegate { _settings.GridView = gridButton.Checked; _settings.Save(); SetGridView(gridButton.Checked); };
-            tools.Items.Add(gridButton);
+            _gridButton = new ToolStripButton("Cuadrícula") { CheckOnClick = true, Checked = _settings.GridView, DisplayStyle = ToolStripItemDisplayStyle.Text };
+            _gridButton.CheckedChanged += delegate { _settings.GridView = _gridButton.Checked; _settings.Save(); SetGridView(_gridButton.Checked); };
+            _sortButton = MakeSortButton();
+            RefreshSort();
+            _queueButton = new ToolStripButton { DisplayStyle = ToolStripItemDisplayStyle.Text, ForeColor = Theme.AccentHover, Visible = false };
+            _queueButton.Click += delegate { OpenQueue(); };
+            tools.Items.Add(_sortButton);
+            tools.Items.Add(_gridButton);
             tools.Items.Add(_updateAll);
+            tools.Items.Add(_queueButton);
 
             var options = new ToolStripDropDownButton("⚙  Opciones") { Alignment = ToolStripItemAlignment.Right };
-            // (las acciones web están en la barra superior)
             options.DropDown.Renderer = Theme.Renderer;
-            options.DropDownItems.Add(new ToolStripMenuItem("Refrescar biblioteca", null, delegate { LoadLibrary(true); }, Keys.F5));
-            options.DropDownItems.Add("Buscar actualizaciones", null, delegate { CheckUpdates(true); });
-            options.DropDownItems.Add("Biblioteca completa (Web API)…", null, delegate { ConfigureAccount(); });
-            options.DropDownItems.Add(new ToolStripSeparator());
-            var closeOpt = new ToolStripMenuItem("Cerrar Steam al salir del juego") { CheckOnClick = true, Checked = _settings.CloseSteamOnGameExit };
-            closeOpt.CheckedChanged += delegate { _settings.CloseSteamOnGameExit = closeOpt.Checked; _settings.Save(); };
-            var closeUpdOpt = new ToolStripMenuItem("Cerrar Steam al terminar de actualizar") { CheckOnClick = true, Checked = _settings.CloseSteamOnUpdateFinished };
-            closeUpdOpt.CheckedChanged += delegate { _settings.CloseSteamOnUpdateFinished = closeUpdOpt.Checked; _settings.Save(); };
-            var minOpt = new ToolStripMenuItem("Minimizar steamn't al jugar") { CheckOnClick = true, Checked = _settings.MinimizeOnPlay };
-            minOpt.CheckedChanged += delegate { _settings.MinimizeOnPlay = minOpt.Checked; _settings.Save(); };
-            var startOpt = new ToolStripMenuItem("Iniciar con Windows") { CheckOnClick = true };
-            try { startOpt.Checked = Startup.IsEnabled; } catch (Exception ex) { Log.Error("Inicio con Windows", ex); }
-            startOpt.CheckedChanged += delegate
-            {
-                try { Startup.Set(startOpt.Checked); }
-                catch (Exception ex) { ShowError("No se pudo cambiar el inicio con Windows", ex); }
-            };
-            options.DropDownItems.Add(startOpt);
-            options.DropDownItems.Add(closeOpt);
-            options.DropDownItems.Add(closeUpdOpt);
-            options.DropDownItems.Add(minOpt);
-            AddExtraOptions(options);
-            options.DropDownItems.Add(new ToolStripSeparator());
-            options.DropDownItems.Add("Cerrar Steam", null, delegate { CloseSteam(); });
-            options.DropDownItems.Add("Abrir carpeta de Steam", null, delegate { if (_steamPath != null) Explore(_steamPath); });
-            options.DropDownItems.Add("Editar steamnt.ini…", null, delegate { EditIni(); });
-            options.DropDownItems.Add("Ver registro de errores", null, delegate
-            {
-                if (File.Exists(Log.FilePath)) Process.Start("notepad.exe", "\"" + Log.FilePath + "\"");
-                else SetStatus("El registro está vacío.");
-            });
-            options.DropDownItems.Add(new ToolStripSeparator());
-            options.DropDownItems.Add("Salir", null, delegate { ExitApp(); });
-
+            FillOptions(options);
             tools.Items.Add(options);
 
             // --- Barra superior con accesos web ---
@@ -267,16 +228,24 @@ namespace Steamnt.UI
                 _launcher.Finished += r => UI(() => OnFinished(r));
                 _launcher.ActivityChanged += list => UI(() => OnActivity(list));
                 _launcher.QueueFailed += ex => UI(() => { LoadLibrary(false); ShowError("No se pudo actualizar", ex); });
-                _launcher.GameStarted += g => UI(() => SetStatus("Jugando a " + g.Name));
+                _launcher.GameStarted += g => UI(() => OnGameStarted(g));
                 _launcher.GameExited += (g, detected) => UI(() => OnGameExited(g, detected));
             }
             SetupTray();
+            SetupFeatures();
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             Theme.DarkTitleBar(Handle);
+            RegisterHotkey();
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            HotKey.Unregister(Handle);
+            base.OnHandleDestroyed(e);
         }
 
         protected override void OnShown(EventArgs e)
@@ -298,6 +267,7 @@ namespace Steamnt.UI
             UpdateMemoryLabel();
             _memTimer.Start();
             SetGridView(_settings.GridView);
+            StartFeatures();
             _launcher.StartMonitor();
             StartClock();
 
@@ -330,6 +300,8 @@ namespace Steamnt.UI
                 _rescanTimer.Dispose();
                 _detailsTimer.Dispose();
                 if (_clock != null) _clock.Dispose();
+                if (_padTimer != null) _padTimer.Dispose();
+                if (_achTimer != null) _achTimer.Dispose();
                 if (_tray != null) _tray.Dispose();
                 _rowSizer.Dispose();
             }
@@ -444,6 +416,9 @@ namespace Steamnt.UI
             Bitmap thumb;
             _thumbs.TryGetValue(g.AppId, out thumb);
             _details.SetGame(g, Covers.FindHero(_steamPath, g.AppId), thumb);
+            ShowAchievements(g);
+            _achTimer.Stop();
+            if (!_achievements.ContainsKey(g.AppId)) _achTimer.Start();
         }
 
         // ---------------- Biblioteca ----------------
@@ -464,8 +439,8 @@ namespace Steamnt.UI
 
         private void Rebuild()
         {
-            int selected = Selected != null ? Selected.AppId : -1;
             _games = SteamLibrary.Merge(_installed, _library, _account);
+            _games.AddRange(_external.Items.Select(ExternalGames.ToGame));
             foreach (var g in _games)
             {
                 long build;
@@ -474,7 +449,6 @@ namespace Steamnt.UI
             }
             RefreshPending();
             PopulateList();
-            if (selected >= 0) Select(selected);
             UpdateDetails();
             LoadCoversAsync();
         }
@@ -560,8 +534,11 @@ namespace Steamnt.UI
             }
         }
 
-        private void PopulateList()
+        /// <param name="keep">Conservar la selección; al buscar o filtrar se va al primero.</param>
+        private void PopulateList(bool keep = true)
         {
+            var ids = keep ? new HashSet<int>(SelectedGames.Select(g => g.AppId)) : new HashSet<int>();
+            int focus = Selected != null ? Selected.AppId : 0;
             string q = _search.Text.Trim();
             var view = _games.Where(PassesFilter);
             if (q.Length > 0) view = view.Where(g => g.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
@@ -573,7 +550,8 @@ namespace Steamnt.UI
             var items = view.Select(g => new ListViewItem(new[] { g.Name, "", "", "", "", "" }) { Tag = g, ImageIndex = -1 }).ToArray();
             _list.Items.AddRange(items);
             _list.ListViewItemSorter = new GameComparer(_sortColumn, _sortDesc);
-            if (_list.Items.Count > 0 && _list.SelectedItems.Count == 0) _list.Items[0].Selected = true;
+            SetSelection(ids, focus);
+            if (_list.Items.Count > 0 && _list.SelectedItems.Count == 0) _list.Items[0].Selected = _list.Items[0].Focused = true;
             _list.EndUpdate();
             if (_list.SelectedIndices.Count > 0) _list.EnsureVisible(_list.SelectedIndices[0]);
             if (_list.Items.Count == 0) UpdateDetails();
@@ -584,7 +562,7 @@ namespace Steamnt.UI
             string text = string.Format("{0} juegos  ·  {1} instalados ({2})  ·  {3} de la familia",
                 _games.Count, installed, FormatSize(_installed.Sum(g => g.SizeOnDisk)), family);
             if (_fetching) text += "  ·  descargando biblioteca…";
-            else if (!HasWebCredentials) text += "  ·  configura la Web API en Opciones para ver la biblioteca completa";
+            else if (!HasWebCredentials) text += "  ·  configura la Web API en Ajustes para ver la biblioteca completa";
             if (!string.IsNullOrEmpty(_libraryNote)) text += "  ·  " + _libraryNote;
             SetStatus(text);
         }
@@ -597,6 +575,7 @@ namespace Steamnt.UI
             _coversRunning = true;
             string steamPath = _steamPath;
             Size size = _thumb;
+            var icons = _external.Items.ToDictionary(x => x.Id, x => x.Exe);
 
             var t = new Thread(() =>
             {
@@ -605,6 +584,13 @@ namespace Steamnt.UI
                 // 1) Caché local (instantáneo).
                 foreach (int id in pending)
                 {
+                    if (id < 0) // no es de Steam: su propio icono
+                    {
+                        string exe;
+                        icons.TryGetValue(id, out exe);
+                        batch.Add(new KeyValuePair<int, Bitmap>(id, IconThumb(exe, size)));
+                        continue;
+                    }
                     string path = Covers.FindHeader(steamPath, id) ?? Covers.FindDownloaded(id);
                     if (path == null) { remote.Add(id); continue; }
                     if (path.Length == 0) continue; // sabemos que no existe
@@ -680,20 +666,22 @@ namespace Steamnt.UI
 
         // ---------------- Acciones ----------------
 
+        /// <summary>El juego de la cabecera: el último marcado si hay varios.</summary>
         private Game Selected
         {
-            get { return _list.SelectedItems.Count > 0 ? (Game)_list.SelectedItems[0].Tag : null; }
+            get
+            {
+                if (_list.SelectedItems.Count == 0) return null;
+                var f = _list.FocusedItem;
+                return (Game)(f != null && f.Selected ? f : _list.SelectedItems[0]).Tag;
+            }
         }
 
         private void Select(int appId)
         {
-            foreach (ListViewItem item in _list.Items)
-            {
-                if (((Game)item.Tag).AppId != appId) continue;
-                item.Selected = true;
-                item.EnsureVisible();
-                return;
-            }
+            SetSelection(new[] { appId }, appId);
+            SyncGrid();
+            if (_grid.Visible) _grid.RevealSelected();
         }
 
         /// <summary>Acción del botón grande, el doble clic y Enter: instalar, actualizar o jugar.</summary>
@@ -702,38 +690,15 @@ namespace Steamnt.UI
             var g = Selected;
             if (g == null) return;
             if (g.Updating) SetStatus(g.Name + " se está actualizando.");
-            else if (g.UpdatePending) UpdateSelected();
+            else if (g.UpdatePending) UpdateGames(new List<Game> { g });
             else Play();
         }
 
-        private void Play()
-        {
-            var g = Selected;
-            if (g == null || _launcher == null) return;
-            try
-            {
-                if (!g.Installed)
-                {
-                    _launcher.Install(g);
-                    SetStatus("Abriendo la instalación de " + g.Name + " en Steam…");
-                    return;
-                }
-                _launcher.Launch(g, _prefs.Get(g.AppId).LaunchOptions);
-                SetStatus("Lanzando " + g.Name + "…");
-                if (_settings.MinimizeOnPlay)
-                {
-                    _minimizedForGame = true;
-                    WindowState = FormWindowState.Minimized;
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowError("No se pudo lanzar el juego", ex);
-            }
-        }
+        private void Play() { PlayGame(Selected); }
 
         private void OnGameExited(Game g, bool detected)
         {
+            OnGameEnded(g, detected);
             SetStatus(detected
                 ? g.Name + " cerrado."
                 : "No se detectó el proceso de " + g.Name + " (Steam no se cerrará solo).");
@@ -750,14 +715,15 @@ namespace Steamnt.UI
         {
             var g = Selected;
             if (g == null || !g.Installed) return;
-            if (Directory.Exists(g.InstallDir)) Explore(g.InstallDir);
+            if (g.InstallDir == null && g.WatchExe != null) Explore(Path.GetDirectoryName(g.WatchExe)); // exe suelto en una carpeta compartida
+            else if (Directory.Exists(g.InstallDir)) Explore(g.InstallDir);
             else SetStatus("La carpeta no existe: " + g.InstallDir);
         }
 
         private void OpenStorePage()
         {
             var g = Selected;
-            if (g != null) Shell(StoreUrl + "app/" + g.AppId);
+            if (g != null && g.IsSteam) Shell(StoreUrl + "app/" + g.AppId);
         }
 
         private void CloseSteam()
@@ -780,11 +746,9 @@ namespace Steamnt.UI
             else PopulateList();
         }
 
-        private void UpdateSelected()
-        {
-            var g = Selected;
-            if (g != null && g.Installed && !g.Updating) UpdateGames(new List<Game> { g });
-        }
+        private static bool CanUpdate(Game g) { return g.IsSteam && g.Installed && !g.Updating; }
+
+        private void UpdateSelected() { UpdateGames(SelectedGames.Where(CanUpdate).ToList()); }
 
         private void UpdateGames(List<Game> games) { if (games.Count > 0) RunUpdate(games, false); }
 
@@ -857,19 +821,6 @@ namespace Steamnt.UI
         private void FocusGames() { if (_grid.Visible) _grid.Focus(); else _list.Focus(); }
 
         // ---------------- Utilidades ----------------
-
-        private void OnColumnClick(object sender, ColumnClickEventArgs e)
-        {
-            if (e.Column == _sortColumn) _sortDesc = !_sortDesc;
-            else
-            {
-                _sortColumn = e.Column;
-                _sortDesc = e.Column == ColSize || e.Column == ColPlaytime || e.Column == ColLastPlayed;
-            }
-            _list.ListViewItemSorter = new GameComparer(_sortColumn, _sortDesc);
-            _list.Invalidate(); // redibuja la flecha de la cabecera
-            SyncGrid();
-        }
 
         private void UpdateMemoryLabel()
         {
