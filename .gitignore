@@ -1,0 +1,9 @@
+# Ejecutable y datos personales (ajustes, biblioteca, portadas, registro, SteamCMD)
+bin/
+
+# Por si se ejecuta desde otra carpeta
+steamnt.ini
+games.json*
+library.json
+*.log
+*.log.old
